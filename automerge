@@ -1,0 +1,1012 @@
+print("[CubeMerger] loading")
+
+local function main()
+local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local UIS = game:GetService("UserInputService")
+local VIM = game:GetService("VirtualInputManager")
+local PathfindingService = game:GetService("PathfindingService")
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+local playerGui = player:WaitForChild("PlayerGui")
+local folder = workspace:WaitForChild("Cubes")
+
+-- Settings
+local TARGET = 2048        -- cube to build up to (also changeable in the panel)
+local MAX_COUNT = 4        -- never make more than this many of the target cube
+local ALREADY_HAVE = 0     -- target cubes you already own (counts toward the max)
+local PARK_SPACING = 30    -- studs kept between target cubes
+local STOCKPILE = 16       -- make this many 2 Cubes before merging
+local REACH = 7
+local STEP = 0.25
+local USE_INSET = false
+local CAM_HEIGHT = 14
+local LOOK_AHEAD = 4
+local DISMISS_POPUPS = false   -- OFF by default; turn on once everything else works
+local IGNORE_PROMPTS = false   -- OFF by default; turns off E prompts on cubes/objects
+local USE_HIDDEN_GUI = false   -- true = executor's hidden UI folder instead of PlayerGui
+local TOGGLE_UI = Enum.KeyCode.RightShift
+local WHITE, RED = "White Cube", "Red Cube"
+
+-- Breaks
+local BREAKS_ENABLED = true
+local BREAK_EVERY = {8 * 60, 15 * 60}   -- a break starts every 8-15 min (random, in seconds)
+local BREAK_LENGTH = {60, 120}          -- each break lasts 1:00-2:00 (random, to the second)
+local DANCES = {"dance", "dance2", "dance3"}
+
+-- Obstacles
+local ZONE_MARGIN = 3      -- studs of padding added around the area you mark
+local ZONE_HEIGHT = 25
+local SHOW_ZONES = true    -- show marked areas as red boxes
+
+local TARGET_OPTIONS = {1024, 2048, 4096, 8192}
+
+local busy, stopFlag = false, false
+local phase = "gather"
+local madeTarget = 0
+local home = nil
+local nextBreak = 0
+local dismissPopups = function() end   -- defined after the UI exists
+
+---------------------------------------------------------------- ignore E prompts
+if IGNORE_PROMPTS then
+    local function kill(p)
+        if p:IsA("ProximityPrompt") then
+            p.Enabled = false
+            p:GetPropertyChangedSignal("Enabled"):Connect(function()
+                if p.Enabled then p.Enabled = false end
+            end)
+        end
+    end
+    for _, d in ipairs(workspace:GetDescendants()) do pcall(kill, d) end
+    workspace.DescendantAdded:Connect(function(d) pcall(kill, d) end)
+end
+
+---------------------------------------------------------------- helpers
+local function getPart(obj)
+    if not obj then return nil end
+    if obj:IsA("BasePart") then return obj end
+    if obj:IsA("Model") then
+        return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+    end
+end
+
+local function root()
+    local c = player.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function numOf(name)
+    local l = name:lower()
+    if l:find("white") or l:find("red") then return nil end
+    return tonumber((name:gsub(",", "")):match("%d+"))
+end
+
+local function cubesNamed(name)
+    local out = {}
+    for _, obj in ipairs(folder:GetChildren()) do
+        if obj.Name == name then
+            local p = getPart(obj)
+            if p then table.insert(out, {obj = obj, part = p}) end
+        end
+    end
+    return out
+end
+
+local function nearest(list, pos, skip)
+    local best, bd
+    for _, c in ipairs(list) do
+        if (not skip or c.obj ~= skip.obj) and c.obj.Parent then
+            local d = (c.part.Position - pos).Magnitude
+            if not bd or d < bd then best, bd = c, d end
+        end
+    end
+    return best
+end
+
+local function twosCount()
+    local n = 0
+    for _, obj in ipairs(folder:GetChildren()) do
+        if numOf(obj.Name) == 2 then n += 1 end
+    end
+    return n
+end
+
+local function haveTarget()
+    return ALREADY_HAVE + madeTarget
+end
+
+local function canMake(n)
+    local result = n * 2
+    if result > TARGET then return false end
+    if result == TARGET and haveTarget() >= MAX_COUNT then return false end
+    return true
+end
+
+print("[CubeMerger] helpers ok")
+
+---------------------------------------------------------------- movement (pathfinding)
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function blocked(r, targetPos)
+    rayParams.FilterDescendantsInstances = {player.Character, folder}
+    local dir = Vector3.new(targetPos.X - r.Position.X, 0, targetPos.Z - r.Position.Z)
+    if dir.Magnitude < 0.1 then return false end
+    dir = dir.Unit * LOOK_AHEAD
+    for _, h in ipairs({-2, 0.5}) do
+        if workspace:Raycast(r.Position + Vector3.new(0, h, 0), dir, rayParams) then
+            return true
+        end
+    end
+    return false
+end
+
+local function flatDist(a, b)
+    return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function walkTo(part)
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if not (hum and root()) then return false end
+
+    local path = PathfindingService:CreatePath({
+        AgentRadius = 3,
+        AgentHeight = 6,
+        AgentCanJump = true,
+        WaypointSpacing = 4,
+    })
+
+    local t0 = os.clock()
+    while not stopFlag and part.Parent do
+        local r = root()
+        if not r then return false end
+        if (part.Position - r.Position).Magnitude <= REACH then return true end
+        if os.clock() - t0 > 40 then return false end
+        dismissPopups()
+
+        local ok = pcall(function() path:ComputeAsync(r.Position, part.Position) end)
+
+        if ok and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            for i = 2, #wps do
+                if stopFlag or not part.Parent then break end
+                local wp = wps[i]
+                if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+                hum:MoveTo(wp.Position)
+
+                local tw, lastT, lastPos = os.clock(), os.clock(), r.Position
+                while not stopFlag and flatDist(r.Position, wp.Position) > 3 do
+                    r = root()
+                    if not r then return false end
+                    if (part.Position - r.Position).Magnitude <= REACH then return true end
+                    if os.clock() - lastT > 0.5 then
+                        if (r.Position - lastPos).Magnitude < 1 then
+                            hum.Jump = true
+                            hum:MoveTo(wp.Position)
+                        end
+                        lastPos, lastT = r.Position, os.clock()
+                    end
+                    if os.clock() - tw > 3 then break end
+                    task.wait(0.1)
+                end
+
+                if (part.Position - wps[#wps].Position).Magnitude > 8 then break end
+            end
+        else
+            hum:MoveTo(part.Position)
+            if blocked(r, part.Position) then hum.Jump = true end
+            task.wait(0.2)
+        end
+    end
+    return false
+end
+
+---------------------------------------------------------------- mouse
+local function aimFromAbove(part)
+    local r = root()
+    local flat = r and Vector3.new(part.Position.X - r.Position.X, 0, part.Position.Z - r.Position.Z) or Vector3.zero
+    flat = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, -1)
+    camera.CameraType = Enum.CameraType.Scriptable
+    camera.CFrame = CFrame.lookAt(part.Position + Vector3.new(0, CAM_HEIGHT, 0) - flat * 5, part.Position)
+    task.wait(0.15)
+    local v = camera:WorldToViewportPoint(part.Position)
+    local y = v.Y + (USE_INSET and GuiService:GetGuiInset().Y or 0)
+    VIM:SendMouseMoveEvent(v.X, y, game)
+    return v.X, y
+end
+
+local function releaseCamera()
+    camera.CameraType = Enum.CameraType.Custom
+end
+
+local function pressQ()
+    VIM:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
+    task.wait(0.06)
+    VIM:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
+end
+
+local function clickOn(part)
+    local x, y = aimFromAbove(part)
+    task.wait(0.08)
+    VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+    task.wait(0.06)
+    VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+    task.wait(0.1)
+    releaseCamera()
+end
+
+local function dropOn(part)
+    aimFromAbove(part)
+    task.wait(STEP)
+    pressQ()
+    task.wait(0.1)
+    releaseCamera()
+end
+
+---------------------------------------------------------------- UI
+local parentGui = playerGui
+if USE_HIDDEN_GUI and gethui then
+    local ok, h = pcall(gethui)
+    if ok and h then parentGui = h end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "CubeMerger"
+gui.ResetOnSpawn = false
+gui.Parent = parentGui
+
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(260, 450)
+main.Position = UDim2.new(0, 20, 0.5, -225)
+main.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+main.BorderSizePixel = 0
+main.Active = true
+main.Draggable = true
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+
+local function mkLabel(text, x, y, w, h)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.fromOffset(w, h)
+    l.Position = UDim2.fromOffset(x, y)
+    l.BackgroundTransparency = 1
+    l.TextColor3 = Color3.new(1, 1, 1)
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 14
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Text = text
+    l.Parent = main
+    return l
+end
+
+local function mkButton(text, x, y, w, h, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(w, h)
+    b.Position = UDim2.fromOffset(x, y)
+    b.BackgroundColor3 = color
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 13
+    b.Text = text
+    b.BorderSizePixel = 0
+    b.Parent = main
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+
+mkLabel("Cube Merger  (RShift hides)", 8, 6, 244, 20)
+local status = mkLabel("Idle", 8, 28, 244, 18)
+status.TextSize = 12
+status.TextColor3 = Color3.fromRGB(150, 220, 150)
+
+local autoBtn = mkButton("AUTO CHAIN (start)", 8, 52, 244, 32, Color3.fromRGB(40, 130, 60))
+local btn2 = mkButton("Make 2 Cube once", 8, 90, 118, 26, Color3.fromRGB(180, 60, 60))
+local stopBtn = mkButton("STOP", 134, 90, 118, 26, Color3.fromRGB(140, 40, 40))
+
+local tLabel = mkLabel("Target cube", 8, 124, 72, 24)
+tLabel.TextSize = 12
+local prevBtn = mkButton("<", 82, 124, 26, 24, Color3.fromRGB(60, 60, 70))
+local targetBox = Instance.new("TextBox")
+targetBox.Size = UDim2.fromOffset(76, 24)
+targetBox.Position = UDim2.fromOffset(112, 124)
+targetBox.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+targetBox.TextColor3 = Color3.new(1, 1, 1)
+targetBox.Font = Enum.Font.GothamBold
+targetBox.TextSize = 14
+targetBox.ClearTextOnFocus = false
+targetBox.Text = tostring(TARGET)
+targetBox.BorderSizePixel = 0
+targetBox.Parent = main
+Instance.new("UICorner", targetBox).CornerRadius = UDim.new(0, 6)
+local nextBtn = mkButton(">", 192, 124, 26, 24, Color3.fromRGB(60, 60, 70))
+
+local breakBtn = mkButton("Breaks: ON", 8, 154, 118, 26, Color3.fromRGB(70, 90, 160))
+local markBtn = mkButton("Mark obstacle", 134, 154, 118, 26, Color3.fromRGB(160, 100, 40))
+local undoBtn = mkButton("Undo obstacle", 8, 184, 118, 26, Color3.fromRGB(60, 60, 70))
+local clearBtn = mkButton("Clear obstacles", 134, 184, 118, 26, Color3.fromRGB(60, 60, 70))
+
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -16, 1, -224)
+list.Position = UDim2.fromOffset(8, 216)
+list.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 4
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.CanvasSize = UDim2.new()
+list.Parent = main
+Instance.new("UIListLayout", list).Padding = UDim.new(0, 3)
+
+print("[CubeMerger] UI ready")
+
+local function validTarget(n)
+    if not n then return false end
+    n = math.floor(n)
+    return n == 1024 or n == 2048 or n == 4096 or n == 8192
+end
+
+local function setTarget(n)
+    if busy then
+        status.Text = "Press STOP to change the target"
+        targetBox.Text = tostring(TARGET)
+        return
+    end
+    if not validTarget(n) then
+        status.Text = "Use 1024, 2048, 4096 or 8192"
+        targetBox.Text = tostring(TARGET)
+        return
+    end
+    n = math.floor(n)
+    if n ~= TARGET then madeTarget = 0 end
+    TARGET = n
+    targetBox.Text = tostring(TARGET)
+    status.Text = "Target set to " .. TARGET
+end
+
+local function stepTarget(dir)
+    local idx = table.find(TARGET_OPTIONS, TARGET) or 2
+    idx = math.clamp(idx + dir, 1, #TARGET_OPTIONS)
+    setTarget(TARGET_OPTIONS[idx])
+end
+
+prevBtn.MouseButton1Click:Connect(function() stepTarget(-1) end)
+nextBtn.MouseButton1Click:Connect(function() stepTarget(1) end)
+targetBox.FocusLost:Connect(function() setTarget(tonumber(targetBox.Text)) end)
+
+---------------------------------------------------------------- obstacle zones (2-corner marking)
+local zones = {}
+local marking = false
+local corner1, cornerMarker = nil, nil
+
+local function mouseWorldPos()
+    local loc = UIS:GetMouseLocation()
+    local ray = camera:ViewportPointToRay(loc.X, loc.Y)
+    rayParams.FilterDescendantsInstances = {player.Character, folder}
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 1500, rayParams)
+    return hit and hit.Position
+end
+
+local function clearMarker()
+    if cornerMarker then cornerMarker:Destroy() end
+    cornerMarker, corner1 = nil, nil
+end
+
+local function stopMarking()
+    marking = false
+    clearMarker()
+    markBtn.Text = "Mark obstacle"
+    markBtn.BackgroundColor3 = Color3.fromRGB(160, 100, 40)
+end
+
+local function addZone(p1, p2)
+    local minX = math.min(p1.X, p2.X) - ZONE_MARGIN
+    local maxX = math.max(p1.X, p2.X) + ZONE_MARGIN
+    local minZ = math.min(p1.Z, p2.Z) - ZONE_MARGIN
+    local maxZ = math.max(p1.Z, p2.Z) + ZONE_MARGIN
+    local baseY = math.min(p1.Y, p2.Y)
+
+    -- don't trap yourself: refuse if you're standing inside the area
+    local r = root()
+    if r then
+        local p = r.Position
+        if p.X > minX and p.X < maxX and p.Z > minZ and p.Z < maxZ
+            and p.Y < baseY + ZONE_HEIGHT then
+            status.Text = "You're standing in that area, move away first"
+            return false
+        end
+    end
+
+    local part = Instance.new("Part")
+    part.Name = "CubeMergerZone"
+    part.Anchored = true
+    part.CanCollide = true      -- pathfinding treats it as a wall
+    part.CanQuery = false       -- clicks/raycasts pass through it
+    part.CanTouch = false
+    part.CastShadow = false
+    part.Color = Color3.fromRGB(255, 60, 60)
+    part.Material = Enum.Material.SmoothPlastic
+    part.Transparency = SHOW_ZONES and 0.7 or 1
+    part.Size = Vector3.new(math.max(maxX - minX, 2), ZONE_HEIGHT, math.max(maxZ - minZ, 2))
+    part.Position = Vector3.new((minX + maxX) / 2, baseY + ZONE_HEIGHT / 2 - 1, (minZ + maxZ) / 2)
+    part.Parent = workspace
+    table.insert(zones, part)
+    status.Text = "Obstacle #" .. #zones .. " added"
+    return true
+end
+
+markBtn.MouseButton1Click:Connect(function()
+    if marking then
+        stopMarking()
+        status.Text = "Marking cancelled"
+    else
+        marking = true
+        markBtn.Text = "Cancel marking"
+        markBtn.BackgroundColor3 = Color3.fromRGB(190, 60, 60)
+        status.Text = "Click corner 1 of the obstacle"
+    end
+end)
+
+undoBtn.MouseButton1Click:Connect(function()
+    local z = table.remove(zones)
+    if z then
+        z:Destroy()
+        status.Text = "Removed last obstacle (" .. #zones .. " left)"
+    else
+        status.Text = "No obstacles to remove"
+    end
+end)
+
+clearBtn.MouseButton1Click:Connect(function()
+    for _, z in ipairs(zones) do z:Destroy() end
+    zones = {}
+    status.Text = "All obstacles cleared"
+end)
+
+UIS.InputBegan:Connect(function(input, processed)
+    if not marking or processed then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+
+    local pos = mouseWorldPos()
+    if not pos then
+        status.Text = "Click on the ground or the obstacle"
+        return
+    end
+
+    if not corner1 then
+        corner1 = pos
+        cornerMarker = Instance.new("Part")
+        cornerMarker.Shape = Enum.PartType.Ball
+        cornerMarker.Size = Vector3.new(2, 2, 2)
+        cornerMarker.Anchored = true
+        cornerMarker.CanCollide = false
+        cornerMarker.CanQuery = false
+        cornerMarker.CanTouch = false
+        cornerMarker.Material = Enum.Material.Neon
+        cornerMarker.Color = Color3.fromRGB(255, 220, 60)
+        cornerMarker.Position = pos + Vector3.new(0, 1, 0)
+        cornerMarker.Parent = workspace
+        status.Text = "Now click the opposite corner"
+    else
+        local first = corner1
+        clearMarker()
+        if addZone(first, pos) then stopMarking() else
+            -- add failed (standing inside): keep marking so you can retry
+            status.Text = "You're standing in that area, move and click corner 1 again"
+        end
+    end
+end)
+
+---------------------------------------------------------------- popup closer (off by default)
+local baseline = {}
+local lastDismiss = 0
+
+local function guiVisible(g)
+    local cur = g
+    while cur and cur ~= game do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function isBigVisible(d)
+    if not d:IsA("GuiObject") then return false end
+    local vp = camera.ViewportSize
+    if d.AbsoluteSize.X * d.AbsoluteSize.Y < vp.X * vp.Y * 0.2 then return false end
+    local seen = d.BackgroundTransparency < 0.95
+        or ((d:IsA("ImageLabel") or d:IsA("ImageButton")) and d.ImageTransparency < 0.95)
+    return seen and guiVisible(d)
+end
+
+local function isCloseButton(b)
+    local n = b.Name:lower()
+    local t = b:IsA("TextButton") and b.Text:lower():gsub("%s", "") or ""
+    return n:find("close") or n:find("exit") or t:find("close") or t:find("exit")
+        or t == "x" or t == "×" or t == "✕" or t == "✖" or n == "x"
+end
+
+local function clickAt(x, y)
+    VIM:SendMouseMoveEvent(x, y, game)
+    task.wait(0.05)
+    VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+    task.wait(0.05)
+    VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+end
+
+local function inRect(g, x, y)
+    local p, s = g.AbsolutePosition, g.AbsoluteSize
+    return x >= p.X and x <= p.X + s.X and y >= p.Y and y <= p.Y + s.Y
+end
+
+if DISMISS_POPUPS then
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if not d:IsDescendantOf(gui) and isBigVisible(d) then baseline[d] = true end
+    end
+
+    dismissPopups = function(force)
+        if not force and os.clock() - lastDismiss < 1 then return end
+        lastDismiss = os.clock()
+
+        for _ = 1, 3 do
+            local pops = {}
+            for _, d in ipairs(playerGui:GetDescendants()) do
+                if not baseline[d] and not d:IsDescendantOf(gui) and isBigVisible(d) then
+                    table.insert(pops, d)
+                end
+            end
+            if #pops == 0 then return end
+            status.Text = "Closing popup"
+
+            local btn
+            for _, p in ipairs(pops) do
+                local sg = p:FindFirstAncestorOfClass("ScreenGui") or p
+                for _, b in ipairs(sg:GetDescendants()) do
+                    if (b:IsA("TextButton") or b:IsA("ImageButton")) and guiVisible(b) and isCloseButton(b) then
+                        btn = b
+                        break
+                    end
+                end
+                if btn then break end
+            end
+            if btn then
+                local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+                clickAt(p.X + s.X / 2, p.Y + s.Y / 2)
+            else
+                local vp = camera.ViewportSize
+                local spots = {
+                    Vector2.new(vp.X - 15, vp.Y * 0.5),
+                    Vector2.new(15, vp.Y - 15),
+                    Vector2.new(vp.X - 15, vp.Y - 15),
+                }
+                for _, sp in ipairs(spots) do
+                    local inside = inRect(main, sp.X, sp.Y)
+                    for _, p in ipairs(pops) do
+                        if inRect(p, sp.X, sp.Y) then inside = true break end
+                    end
+                    if not inside then clickAt(sp.X, sp.Y) break end
+                end
+            end
+            task.wait(0.4)
+        end
+    end
+end
+
+---------------------------------------------------------------- one merge step
+local function mergeStep(A, B)
+    local nA = numOf(A.obj.Name)
+    local expected = nA and nA * 2 or 2
+
+    local added = {}
+    local conn = folder.ChildAdded:Connect(function(o) table.insert(added, o) end)
+    local function fail() conn:Disconnect() return nil end
+
+    status.Text = "Walking to " .. A.obj.Name
+    if not walkTo(A.part) then return fail() end
+    task.wait(STEP)
+    status.Text = "Grabbing " .. A.obj.Name
+    clickOn(A.part)
+    dismissPopups(true)
+    task.wait(STEP)
+
+    if not B.obj.Parent then return fail() end
+    status.Text = "Carrying to " .. B.obj.Name
+    if not walkTo(B.part) then return fail() end
+    task.wait(STEP)
+    status.Text = "Dropping (Q)"
+    dropOn(B.part)
+    dismissPopups(true)
+
+    local found
+    local t0 = os.clock()
+    while not found and os.clock() - t0 < 5 and not stopFlag do
+        for _, o in ipairs(added) do
+            if o.Parent and numOf(o.Name) == expected then found = o break end
+        end
+        task.wait(0.1)
+    end
+    conn:Disconnect()
+    task.wait(0.3)
+    if found and found.Parent and getPart(found) then
+        status.Text = "Made " .. found.Name
+        return {obj = found, part = getPart(found)}
+    end
+    return nil
+end
+
+---------------------------------------------------------------- parking target cubes apart
+local function pickParkSpot()
+    local base = home or (root() and root().Position)
+    if not base then return end
+
+    local others = {}
+    for _, obj in ipairs(folder:GetChildren()) do
+        if numOf(obj.Name) == TARGET then
+            local p = getPart(obj)
+            if p then table.insert(others, p.Position) end
+        end
+    end
+
+    rayParams.FilterDescendantsInstances = {player.Character, folder}
+    local checker = PathfindingService:CreatePath({AgentRadius = 3, AgentHeight = 6, AgentCanJump = true})
+    local r = root()
+
+    for i = 0, 60 do
+        local ang, rad = i * 2.4, 12 + i * 3
+        local x, z = base.X + math.cos(ang) * rad, base.Z + math.sin(ang) * rad
+        local hit = workspace:Raycast(Vector3.new(x, base.Y + 50, z), Vector3.new(0, -120, 0), rayParams)
+        if hit and math.abs(hit.Position.Y - base.Y) < 6 then
+            local far = true
+            for _, p in ipairs(others) do
+                if flatDist(p, hit.Position) < PARK_SPACING then far = false break end
+            end
+            if far and r then
+                local ok = pcall(function() checker:ComputeAsync(r.Position, hit.Position) end)
+                if ok and checker.Status == Enum.PathStatus.Success then
+                    return hit.Position
+                end
+            end
+        end
+    end
+end
+
+local function parkCube(cube)
+    status.Text = "Parking " .. TARGET .. " cube"
+    local spot = pickParkSpot()
+    if not spot then status.Text = "No free spot to park" return false end
+
+    local marker = Instance.new("Part")
+    marker.Anchored = true
+    marker.CanCollide = false
+    marker.CanQuery = false
+    marker.CanTouch = false
+    marker.Transparency = 1
+    marker.Size = Vector3.new(1, 1, 1)
+    marker.Position = spot + Vector3.new(0, 2, 0)
+    marker.Parent = workspace
+
+    local ok = false
+    if cube.obj.Parent and walkTo(cube.part) then
+        task.wait(STEP)
+        clickOn(cube.part)
+        dismissPopups(true)
+        task.wait(STEP)
+        if walkTo(marker) then
+            task.wait(STEP)
+            dropOn(marker)
+            ok = true
+        end
+    end
+    marker:Destroy()
+    return ok
+end
+
+---------------------------------------------------------------- picking what to merge
+local function whiteRed()
+    local r = root()
+    if not r then return end
+    local A = nearest(cubesNamed(WHITE), r.Position)
+    local B = A and nearest(cubesNamed(RED), A.part.Position)
+    if A and B then return A, B end
+end
+
+local function lowestPair()
+    local r = root()
+    if not r then return end
+    local counts = {}
+    for _, obj in ipairs(folder:GetChildren()) do
+        local n = numOf(obj.Name)
+        if n and canMake(n) then
+            counts[obj.Name] = counts[obj.Name] or {n = n, c = 0}
+            counts[obj.Name].c += 1
+        end
+    end
+    local bestName, bestN
+    for name, v in pairs(counts) do
+        if v.c >= 2 and (not bestN or v.n < bestN) then bestName, bestN = name, v.n end
+    end
+    if not bestName then return end
+    local cubes = cubesNamed(bestName)
+    local A = nearest(cubes, r.Position)
+    local B = A and nearest(cubes, A.part.Position, A)
+    if A and B then return A, B end
+end
+
+local function pickPair(carry)
+    if carry and carry.obj.Parent then
+        local n = numOf(carry.obj.Name)
+        if n and canMake(n) then
+            local partner = nearest(cubesNamed(carry.obj.Name), carry.part.Position, carry)
+            if partner then return carry, partner end
+        end
+    end
+
+    if phase == "gather" and twosCount() >= STOCKPILE then phase = "merge" end
+    if phase == "gather" then
+        local A, B = whiteRed()
+        if A then return A, B end
+        phase = "merge"
+    end
+
+    local A, B = lowestPair()
+    if A then return A, B end
+
+    phase = "gather"
+    return whiteRed()
+end
+
+---------------------------------------------------------------- failure recovery
+local function unstick()
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    local r = root()
+    if not (hum and r) then return end
+    local a = math.random() * math.pi * 2
+    local target = r.Position + Vector3.new(math.cos(a), 0, math.sin(a)) * 15
+    local t0 = os.clock()
+    while os.clock() - t0 < 1.5 and not stopFlag do
+        hum:MoveTo(target)
+        hum.Jump = true
+        task.wait(0.2)
+    end
+end
+
+local function remap(failN)
+    status.Text = "Remapping (fail #" .. failN .. ")"
+    releaseCamera()
+    pressQ()
+    dismissPopups(true)
+    if failN % 3 == 0 then unstick() end
+    task.wait(1)
+end
+
+---------------------------------------------------------------- break time (random dance)
+local function scheduleBreak()
+    nextBreak = os.clock() + math.random(BREAK_EVERY[1], BREAK_EVERY[2])
+end
+
+local function doEmote(name)
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    -- 1) Roblox's own emote system (same thing /e dance triggers)
+    local ok, res = pcall(function() return hum:PlayEmote(name) end)
+    if ok and res then return end
+
+    -- 2) fall back to typing the chat command
+    pcall(function()
+        local TCS = game:GetService("TextChatService")
+        local channels = TCS:FindFirstChild("TextChannels")
+        local general = channels and channels:FindFirstChild("RBXGeneral")
+        if general then
+            general:SendAsync("/e " .. name)
+            return
+        end
+        local RS = game:GetService("ReplicatedStorage")
+        local events = RS:FindFirstChild("DefaultChatSystemChatEvents")
+        local say = events and events:FindFirstChild("SayMessageRequest")
+        if say then say:FireServer("/e " .. name, "All") end
+    end)
+end
+
+local function takeBreak()
+    local len = math.random(BREAK_LENGTH[1], BREAK_LENGTH[2])   -- whole seconds, e.g. 1:37
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    local r = root()
+    releaseCamera()
+    if hum and r then hum:MoveTo(r.Position) end                -- stand still
+
+    local t0, lastEmote = os.clock(), -1000
+    while not stopFlag and os.clock() - t0 < len do
+        if os.clock() - lastEmote > 20 then
+            doEmote(DANCES[math.random(#DANCES)])
+            lastEmote = os.clock()
+        end
+        local left = math.max(0, math.ceil(len - (os.clock() - t0)))
+        status.Text = string.format("Break: %d:%02d left", math.floor(left / 60), left % 60)
+        task.wait(0.5)
+    end
+
+    -- step forward a hair to end the emote, then carry on
+    hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if hum then
+        hum:Move(Vector3.new(0, 0, -1), true)
+        task.wait(0.15)
+        hum:Move(Vector3.zero, true)
+    end
+    scheduleBreak()
+end
+
+breakBtn.MouseButton1Click:Connect(function()
+    BREAKS_ENABLED = not BREAKS_ENABLED
+    breakBtn.Text = "Breaks: " .. (BREAKS_ENABLED and "ON" or "OFF")
+    breakBtn.BackgroundColor3 = BREAKS_ENABLED and Color3.fromRGB(70, 90, 160) or Color3.fromRGB(60, 60, 70)
+    if BREAKS_ENABLED then scheduleBreak() end
+end)
+breakBtn.Text = "Breaks: " .. (BREAKS_ENABLED and "ON" or "OFF")
+
+---------------------------------------------------------------- main loop
+local function autoChain()
+    if busy then return end
+    busy, stopFlag = true, false
+    phase = "gather"
+    home = root() and root().Position or home
+    autoBtn.Text = "AUTO CHAIN (running)"
+    scheduleBreak()
+    local carry, fails = nil, 0
+    local finalMsg = "Stopped"
+
+    while not stopFlag do
+        if haveTarget() >= MAX_COUNT then
+            finalMsg = "Done: " .. haveTarget() .. " x " .. TARGET .. " cubes"
+            break
+        end
+
+        -- breaks only happen between merges, never while carrying a cube
+        if BREAKS_ENABLED and os.clock() >= nextBreak then
+            takeBreak()
+            carry = nil
+            if stopFlag then break end
+        end
+
+        dismissPopups()
+        local A, B = pickPair(carry)
+        if not A then
+            carry = nil
+            status.Text = "Waiting for cubes..."
+            task.wait(3)
+        else
+            local new = mergeStep(A, B)
+            if new then
+                fails = 0
+                if numOf(new.obj.Name) == TARGET then
+                    madeTarget += 1
+                    carry = nil
+                    parkCube(new)
+                    status.Text = TARGET .. " cubes: " .. haveTarget() .. "/" .. MAX_COUNT
+                else
+                    carry = (phase == "merge") and new or nil
+                    if phase == "gather" then
+                        status.Text = "Stockpile: " .. twosCount() .. "/" .. STOCKPILE .. " twos"
+                    end
+                end
+            elseif not stopFlag then
+                carry = nil
+                fails += 1
+                remap(fails)
+            end
+        end
+    end
+
+    releaseCamera()
+    status.Text = finalMsg
+    autoBtn.Text = "AUTO CHAIN (start)"
+    busy = false
+end
+
+local function runOnce(nameA, nameB)
+    if busy then return end
+    local n = numOf(nameA)
+    if nameA == nameB and not n then
+        status.Text = "Use 'Make 2 Cube' for White/Red"
+        return
+    end
+    if n and not canMake(n) then
+        status.Text = "Blocked by the target/cap"
+        return
+    end
+    busy, stopFlag = true, false
+    local r = root()
+    local A = r and nearest(cubesNamed(nameA), r.Position)
+    local B = A and nearest(cubesNamed(nameB), A.part.Position, nameA == nameB and A or nil)
+    if A and B then
+        local new = mergeStep(A, B)
+        if new and numOf(new.obj.Name) == TARGET then
+            madeTarget += 1
+            parkCube(new)
+        end
+    else
+        status.Text = "No pair for " .. nameA
+    end
+    releaseCamera()
+    busy = false
+end
+
+autoBtn.MouseButton1Click:Connect(function() task.spawn(autoChain) end)
+btn2.MouseButton1Click:Connect(function()
+    if busy then return end
+    busy, stopFlag = true, false
+    local A, B = whiteRed()
+    if A then mergeStep(A, B) else status.Text = "Need a White + Red cube" end
+    releaseCamera()
+    busy = false
+end)
+stopBtn.MouseButton1Click:Connect(function() stopFlag = true end)
+
+---------------------------------------------------------------- list refresh
+local lastSig = ""
+local function refresh()
+    local counts = {}
+    for _, obj in ipairs(folder:GetChildren()) do
+        counts[obj.Name] = (counts[obj.Name] or 0) + 1
+    end
+    local names = {}
+    for n in pairs(counts) do table.insert(names, n) end
+    table.sort(names)
+
+    local sig = ""
+    for _, n in ipairs(names) do sig ..= n .. counts[n] .. ";" end
+    if sig == lastSig then return end
+    lastSig = sig
+
+    for _, c in ipairs(list:GetChildren()) do
+        if c:IsA("Frame") then c:Destroy() end
+    end
+    for _, n in ipairs(names) do
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -6, 0, 26)
+        row.BackgroundTransparency = 1
+        row.Parent = list
+
+        local t = Instance.new("TextLabel")
+        t.Size = UDim2.new(1, -70, 1, 0)
+        t.BackgroundTransparency = 1
+        t.TextColor3 = Color3.new(1, 1, 1)
+        t.Font = Enum.Font.Gotham
+        t.TextSize = 12
+        t.TextXAlignment = Enum.TextXAlignment.Left
+        t.Text = n .. "  x" .. counts[n]
+        t.Parent = row
+
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(62, 22)
+        b.Position = UDim2.new(1, -62, 0, 2)
+        b.BackgroundColor3 = counts[n] >= 2 and Color3.fromRGB(50, 110, 200) or Color3.fromRGB(70, 70, 80)
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.Text = "Merge"
+        b.BorderSizePixel = 0
+        b.Parent = row
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+        b.MouseButton1Click:Connect(function() task.spawn(runOnce, n, n) end)
+    end
+end
+
+task.spawn(function()
+    while gui.Parent do
+        pcall(refresh)
+        task.wait(1.5)
+    end
+end)
+
+UIS.InputBegan:Connect(function(input, processed)
+    if not processed and input.KeyCode == TOGGLE_UI then main.Visible = not main.Visible end
+end)
+
+print("[CubeMerger] ready")
+end
+
+local ok, err = xpcall(main, debug.traceback)
+if not ok then
+    warn("[CubeMerger] FAILED: " .. tostring(err))
+end
