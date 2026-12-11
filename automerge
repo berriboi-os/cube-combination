@@ -22,6 +22,7 @@ local STEP = 0.25
 local USE_INSET = false
 local CAM_HEIGHT = 14
 local LOOK_AHEAD = 4
+local HOLD_RIGHT_CLICK = true  -- hold right click while turning the camera (set false if the game reacts to it)
 local DISMISS_POPUPS = false   -- OFF by default; turn on once everything else works
 local IGNORE_PROMPTS = false   -- OFF by default; turns off E prompts on cubes/objects
 local USE_HIDDEN_GUI = false   -- true = executor's hidden UI folder instead of PlayerGui
@@ -30,8 +31,8 @@ local WHITE, RED = "White Cube", "Red Cube"
 
 -- Breaks
 local BREAKS_ENABLED = true
-local BREAK_EVERY = {8 * 60, 15 * 60}   -- a break starts every 8-15 min (random, in seconds)
-local BREAK_LENGTH = {60, 120}          -- each break lasts 1:00-2:00 (random, to the second)
+local BREAK_EVERY = {60, 120}     -- a break starts every 1-2 min (random, in seconds)
+local BREAK_LENGTH = {60, 120}    -- each break lasts 1:00-2:00 (random, to the second)
 local DANCES = {"dance", "dance2", "dance3"}
 
 -- Obstacles
@@ -63,6 +64,9 @@ if IGNORE_PROMPTS then
 end
 
 ---------------------------------------------------------------- helpers
+local function rnd(a, b) return a + math.random() * (b - a) end
+local function pause(a, b) task.wait(rnd(a, b)) end
+
 local function getPart(obj)
     if not obj then return nil end
     if obj:IsA("BasePart") then return obj end
@@ -125,7 +129,7 @@ end
 
 print("[CubeMerger] helpers ok")
 
----------------------------------------------------------------- movement (pathfinding)
+---------------------------------------------------------------- movement (pathfinding, short human-like steps)
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -146,6 +150,17 @@ local function flatDist(a, b)
     return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
 end
 
+local function stepMove(hum, target)
+    hum:MoveTo(target)
+    local t0 = os.clock()
+    while not stopFlag and os.clock() - t0 < 1.2 do
+        local r = root()
+        if not r then return end
+        if flatDist(r.Position, target) < 1.5 then break end
+        task.wait(0.05)
+    end
+end
+
 local function walkTo(part)
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     if not (hum and root()) then return false end
@@ -154,66 +169,146 @@ local function walkTo(part)
         AgentRadius = 3,
         AgentHeight = 6,
         AgentCanJump = true,
-        WaypointSpacing = 4,
+        WaypointSpacing = 6,
     })
+
+    local reach = REACH - rnd(0, 2)
+    local aimOffset = Vector3.new(rnd(-2, 2), 0, rnd(-2, 2))
+    pause(0.15, 0.5)
 
     local t0 = os.clock()
     while not stopFlag and part.Parent do
         local r = root()
         if not r then return false end
-        if (part.Position - r.Position).Magnitude <= REACH then return true end
+        if (part.Position - r.Position).Magnitude <= reach then return true end
         if os.clock() - t0 > 40 then return false end
         dismissPopups()
 
-        local ok = pcall(function() path:ComputeAsync(r.Position, part.Position) end)
+        local goal = part.Position + aimOffset
+        local ok = pcall(function() path:ComputeAsync(r.Position, goal) end)
 
         if ok and path.Status == Enum.PathStatus.Success then
             local wps = path:GetWaypoints()
+            local stuck = 0
             for i = 2, #wps do
                 if stopFlag or not part.Parent then break end
                 local wp = wps[i]
                 if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-                hum:MoveTo(wp.Position)
+                local advance = rnd(3, 5.5)
+                local replan = false
 
-                local tw, lastT, lastPos = os.clock(), os.clock(), r.Position
-                while not stopFlag and flatDist(r.Position, wp.Position) > 3 do
+                while not stopFlag and part.Parent do
                     r = root()
                     if not r then return false end
-                    if (part.Position - r.Position).Magnitude <= REACH then return true end
-                    if os.clock() - lastT > 0.5 then
-                        if (r.Position - lastPos).Magnitude < 1 then
-                            hum.Jump = true
-                            hum:MoveTo(wp.Position)
-                        end
-                        lastPos, lastT = r.Position, os.clock()
+                    if (part.Position - r.Position).Magnitude <= reach then return true end
+                    local remaining = flatDist(r.Position, wp.Position)
+                    if remaining <= advance then break end
+                    if os.clock() - t0 > 40 then return false end
+
+                    local dir = Vector3.new(wp.Position.X - r.Position.X, 0, wp.Position.Z - r.Position.Z).Unit
+                    local side = Vector3.new(-dir.Z, 0, dir.X) * rnd(-1.5, 1.5)
+                    local stepLen = math.min(rnd(4, 9), remaining)
+                    local before = r.Position
+                    stepMove(hum, r.Position + dir * stepLen + side)
+
+                    if math.random() < 0.35 then
+                        local rr = root()
+                        if rr then hum:MoveTo(rr.Position) end
+                        pause(0.04, 0.22)
                     end
-                    if os.clock() - tw > 3 then break end
-                    task.wait(0.1)
+
+                    local r2 = root()
+                    if not r2 then return false end
+                    if (r2.Position - before).Magnitude < 0.8 then
+                        stuck += 1
+                        hum.Jump = true
+                        if stuck >= 3 then replan = true break end
+                    else
+                        stuck = 0
+                    end
                 end
 
+                if replan then break end
                 if (part.Position - wps[#wps].Position).Magnitude > 8 then break end
             end
         else
-            hum:MoveTo(part.Position)
-            if blocked(r, part.Position) then hum.Jump = true end
-            task.wait(0.2)
+            local dir = Vector3.new(part.Position.X - r.Position.X, 0, part.Position.Z - r.Position.Z)
+            if dir.Magnitude > 0.1 then
+                if blocked(r, part.Position) then hum.Jump = true end
+                stepMove(hum, r.Position + dir.Unit * math.min(rnd(4, 9), dir.Magnitude))
+            end
+            pause(0.05, 0.2)
         end
     end
     return false
 end
 
----------------------------------------------------------------- mouse
+---------------------------------------------------------------- mouse + camera (human-like)
+local function smoothCamera(cf, dur)
+    camera.CameraType = Enum.CameraType.Scriptable
+    local start = camera.CFrame
+    local t0 = os.clock()
+    while true do
+        local t = (os.clock() - t0) / dur
+        if t >= 1 then break end
+        local e = t * t * (3 - 2 * t)
+        camera.CFrame = start:Lerp(cf, e)
+        task.wait()
+    end
+    camera.CFrame = cf
+end
+
+local function rightHold(down)
+    if not HOLD_RIGHT_CLICK then return end
+    local loc = UIS:GetMouseLocation()
+    VIM:SendMouseButtonEvent(loc.X, loc.Y, 1, down, game, 0)
+end
+
+local function turnToward(cf)
+    rightHold(true)
+    task.wait(rnd(0.05, 0.15))
+    local drift = CFrame.Angles(rnd(-0.05, 0.05), rnd(-0.08, 0.08), 0)
+    smoothCamera(cf * drift, rnd(0.3, 0.55))
+    smoothCamera(cf, rnd(0.1, 0.2))
+    task.wait(rnd(0.05, 0.12))
+    rightHold(false)
+end
+
+local function humanMouseMove(tx, ty)
+    local from = UIS:GetMouseLocation()
+    local sx, sy = from.X, from.Y
+    local dx, dy = tx - sx, ty - sy
+    local dist = math.sqrt(dx * dx + dy * dy)
+    if dist < 2 then return end
+
+    local nx, ny = -dy / dist, dx / dist
+    local bend = rnd(-0.2, 0.2) * dist
+    local cx, cy = sx + dx / 2 + nx * bend, sy + dy / 2 + ny * bend
+    local steps = math.clamp(math.floor(dist / 25), 8, 30)
+
+    for i = 1, steps do
+        local t = i / steps
+        local e = t * t * (3 - 2 * t)
+        local x = (1 - e) ^ 2 * sx + 2 * (1 - e) * e * cx + e ^ 2 * tx
+        local y = (1 - e) ^ 2 * sy + 2 * (1 - e) * e * cy + e ^ 2 * ty
+        VIM:SendMouseMoveEvent(x + rnd(-0.6, 0.6), y + rnd(-0.6, 0.6), game)
+        task.wait(rnd(0.006, 0.018))
+    end
+    VIM:SendMouseMoveEvent(tx, ty, game)
+end
+
 local function aimFromAbove(part)
     local r = root()
     local flat = r and Vector3.new(part.Position.X - r.Position.X, 0, part.Position.Z - r.Position.Z) or Vector3.zero
     flat = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, -1)
-    camera.CameraType = Enum.CameraType.Scriptable
-    camera.CFrame = CFrame.lookAt(part.Position + Vector3.new(0, CAM_HEIGHT, 0) - flat * 5, part.Position)
-    task.wait(0.15)
+    local cf = CFrame.lookAt(part.Position + Vector3.new(0, CAM_HEIGHT, 0) - flat * 5, part.Position)
+    turnToward(cf)
+
     local v = camera:WorldToViewportPoint(part.Position)
-    local y = v.Y + (USE_INSET and GuiService:GetGuiInset().Y or 0)
-    VIM:SendMouseMoveEvent(v.X, y, game)
-    return v.X, y
+    local x = v.X + rnd(-3, 3)
+    local y = v.Y + (USE_INSET and GuiService:GetGuiInset().Y or 0) + rnd(-3, 3)
+    humanMouseMove(x, y)
+    return x, y
 end
 
 local function releaseCamera()
@@ -222,25 +317,25 @@ end
 
 local function pressQ()
     VIM:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
-    task.wait(0.06)
+    task.wait(rnd(0.05, 0.12))
     VIM:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
 end
 
 local function clickOn(part)
     local x, y = aimFromAbove(part)
-    task.wait(0.08)
+    pause(0.12, 0.35)
     VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
-    task.wait(0.06)
+    task.wait(rnd(0.05, 0.12))
     VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
-    task.wait(0.1)
+    pause(0.1, 0.25)
     releaseCamera()
 end
 
 local function dropOn(part)
     aimFromAbove(part)
-    task.wait(STEP)
+    pause(0.15, 0.4)
     pressQ()
-    task.wait(0.1)
+    pause(0.1, 0.25)
     releaseCamera()
 end
 
@@ -405,7 +500,6 @@ local function addZone(p1, p2)
     local maxZ = math.max(p1.Z, p2.Z) + ZONE_MARGIN
     local baseY = math.min(p1.Y, p2.Y)
 
-    -- don't trap yourself: refuse if you're standing inside the area
     local r = root()
     if r then
         local p = r.Position
@@ -419,8 +513,8 @@ local function addZone(p1, p2)
     local part = Instance.new("Part")
     part.Name = "CubeMergerZone"
     part.Anchored = true
-    part.CanCollide = true      -- pathfinding treats it as a wall
-    part.CanQuery = false       -- clicks/raycasts pass through it
+    part.CanCollide = true
+    part.CanQuery = false
     part.CanTouch = false
     part.CastShadow = false
     part.Color = Color3.fromRGB(255, 60, 60)
@@ -490,7 +584,6 @@ UIS.InputBegan:Connect(function(input, processed)
         local first = corner1
         clearMarker()
         if addZone(first, pos) then stopMarking() else
-            -- add failed (standing inside): keep marking so you can retry
             status.Text = "You're standing in that area, move and click corner 1 again"
         end
     end
@@ -788,11 +881,9 @@ local function doEmote(name)
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     if not hum then return end
 
-    -- 1) Roblox's own emote system (same thing /e dance triggers)
     local ok, res = pcall(function() return hum:PlayEmote(name) end)
     if ok and res then return end
 
-    -- 2) fall back to typing the chat command
     pcall(function()
         local TCS = game:GetService("TextChatService")
         local channels = TCS:FindFirstChild("TextChannels")
@@ -809,11 +900,11 @@ local function doEmote(name)
 end
 
 local function takeBreak()
-    local len = math.random(BREAK_LENGTH[1], BREAK_LENGTH[2])   -- whole seconds, e.g. 1:37
+    local len = math.random(BREAK_LENGTH[1], BREAK_LENGTH[2])
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     local r = root()
     releaseCamera()
-    if hum and r then hum:MoveTo(r.Position) end                -- stand still
+    if hum and r then hum:MoveTo(r.Position) end
 
     local t0, lastEmote = os.clock(), -1000
     while not stopFlag and os.clock() - t0 < len do
@@ -826,7 +917,6 @@ local function takeBreak()
         task.wait(0.5)
     end
 
-    -- step forward a hair to end the emote, then carry on
     hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     if hum then
         hum:Move(Vector3.new(0, 0, -1), true)
@@ -861,7 +951,6 @@ local function autoChain()
             break
         end
 
-        -- breaks only happen between merges, never while carrying a cube
         if BREAKS_ENABLED and os.clock() >= nextBreak then
             takeBreak()
             carry = nil
