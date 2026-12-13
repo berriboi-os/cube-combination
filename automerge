@@ -1,6 +1,9 @@
 print("[CubeMerger] loading")
 
 local function main()
+-- real wall-clock time (some executors' os.clock only counts CPU time, which stretched the breaks)
+local os = setmetatable({clock = tick}, {__index = os})
+
 local Players = game:GetService("Players")
 local GuiService = game:GetService("GuiService")
 local UIS = game:GetService("UserInputService")
@@ -12,7 +15,7 @@ local playerGui = player:WaitForChild("PlayerGui")
 local folder = workspace:WaitForChild("Cubes")
 
 -- Settings
-local TARGET = 1048        -- cube to build up to (also changeable in the panel)
+local TARGET = 1024        -- cube to build up to (also changeable in the panel)
 local MAX_COUNT = 8        -- never make more than this many of the target cube
 local ALREADY_HAVE = 0     -- target cubes you already own (counts toward the max)
 local PARK_SPACING = 30    -- studs kept between target cubes
@@ -23,8 +26,8 @@ local USE_INSET = false
 local CAM_HEIGHT = 14
 local LOOK_AHEAD = 4
 local HOLD_RIGHT_CLICK = true  -- hold right click while turning the camera (set false if the game reacts to it)
-local DISMISS_POPUPS = false   -- OFF by default; turn on once everything else works
-local IGNORE_PROMPTS = false   -- OFF by default; turns off E prompts on cubes/objects
+local DISMISS_POPUPS = true   -- OFF by default; turn on once everything else works
+local IGNORE_PROMPTS = true   -- OFF by default; turns off E prompts on cubes/objects
 local USE_HIDDEN_GUI = false   -- true = executor's hidden UI folder instead of PlayerGui
 local TOGGLE_UI = Enum.KeyCode.RightShift
 local WHITE, RED = "White Cube", "Red Cube"
@@ -47,6 +50,7 @@ local phase = "gather"
 local madeTarget = 0
 local home = nil
 local nextBreak = 0
+local normalWalk = nil
 local dismissPopups = function() end   -- defined after the UI exists
 
 ---------------------------------------------------------------- ignore E prompts
@@ -899,6 +903,45 @@ local function doEmote(name)
     end)
 end
 
+local function wakeUp()
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local r = root()
+    if not (hum and r) then return end
+    status.Text = "Break over, resuming..."
+
+    -- stop the emote animation
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if animator then
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            pcall(function() track:Stop(0.2) end)
+        end
+    end
+
+    -- put the character back to normal
+    hum.PlatformStand = false
+    hum.Sit = false
+    hum.AutoRotate = true
+    if hum.WalkSpeed <= 0 then hum.WalkSpeed = normalWalk or 16 end
+    pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    task.wait(0.3)
+
+    -- make sure it can actually walk before carrying on
+    for _ = 1, 5 do
+        r = root()
+        if not r then return end
+        local look = Vector3.new(r.CFrame.LookVector.X, 0, r.CFrame.LookVector.Z)
+        if look.Magnitude < 0.1 then look = Vector3.new(0, 0, -1) end
+        local before = r.Position
+        hum:MoveTo(before + look.Unit * 6)
+        task.wait(0.7)
+        r = root()
+        if r and (r.Position - before).Magnitude > 1.5 then break end
+        hum.Jump = true
+        task.wait(0.3)
+    end
+end
+
 local function takeBreak()
     local len = math.random(BREAK_LENGTH[1], BREAK_LENGTH[2])
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
@@ -906,23 +949,19 @@ local function takeBreak()
     releaseCamera()
     if hum and r then hum:MoveTo(r.Position) end
 
-    local t0, lastEmote = os.clock(), -1000
-    while not stopFlag and os.clock() - t0 < len do
-        if os.clock() - lastEmote > 20 then
+    -- counts the real time each wait took, so it can't drift
+    local elapsed, lastEmoteAt = 0, -1000
+    while not stopFlag and elapsed < len do
+        if elapsed - lastEmoteAt > 20 then
             doEmote(DANCES[math.random(#DANCES)])
-            lastEmote = os.clock()
+            lastEmoteAt = elapsed
         end
-        local left = math.max(0, math.ceil(len - (os.clock() - t0)))
+        local left = math.max(0, math.ceil(len - elapsed))
         status.Text = string.format("Break: %d:%02d left", math.floor(left / 60), left % 60)
-        task.wait(0.5)
+        elapsed += task.wait(0.5)
     end
 
-    hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-    if hum then
-        hum:Move(Vector3.new(0, 0, -1), true)
-        task.wait(0.15)
-        hum:Move(Vector3.zero, true)
-    end
+    wakeUp()
     scheduleBreak()
 end
 
@@ -940,6 +979,8 @@ local function autoChain()
     busy, stopFlag = true, false
     phase = "gather"
     home = root() and root().Position or home
+    local h0 = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if h0 and h0.WalkSpeed > 0 then normalWalk = h0.WalkSpeed end
     autoBtn.Text = "AUTO CHAIN (running)"
     scheduleBreak()
     local carry, fails = nil, 0
