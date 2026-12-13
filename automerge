@@ -15,8 +15,8 @@ local playerGui = player:WaitForChild("PlayerGui")
 local folder = workspace:WaitForChild("Cubes")
 
 -- Settings
-local TARGET = 1024        -- cube to build up to (also changeable in the panel)
-local MAX_COUNT = 8        -- never make more than this many of the target cube
+local TARGET = 2048        -- cube to build up to (also changeable in the panel)
+local MAX_COUNT = 4        -- never make more than this many of the target cube
 local ALREADY_HAVE = 0     -- target cubes you already own (counts toward the max)
 local PARK_SPACING = 30    -- studs kept between target cubes
 local STOCKPILE = 16       -- make this many 2 Cubes before merging
@@ -26,8 +26,8 @@ local USE_INSET = false
 local CAM_HEIGHT = 14
 local LOOK_AHEAD = 4
 local HOLD_RIGHT_CLICK = true  -- hold right click while turning the camera (set false if the game reacts to it)
-local DISMISS_POPUPS = true   -- OFF by default; turn on once everything else works
-local IGNORE_PROMPTS = true   -- OFF by default; turns off E prompts on cubes/objects
+local DISMISS_POPUPS = false   -- OFF by default; turn on once everything else works
+local IGNORE_PROMPTS = false   -- OFF by default; turns off E prompts on cubes/objects
 local USE_HIDDEN_GUI = false   -- true = executor's hidden UI folder instead of PlayerGui
 local TOGGLE_UI = Enum.KeyCode.RightShift
 local WHITE, RED = "White Cube", "Red Cube"
@@ -50,6 +50,7 @@ local phase = "gather"
 local madeTarget = 0
 local home = nil
 local nextBreak = 0
+local breakEndsAt = nil
 local normalWalk = nil
 local dismissPopups = function() end   -- defined after the UI exists
 
@@ -129,6 +130,11 @@ local function canMake(n)
     if result > TARGET then return false end
     if result == TARGET and haveTarget() >= MAX_COUNT then return false end
     return true
+end
+
+local function mmss(seconds)
+    seconds = math.max(0, math.ceil(seconds))
+    return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
 end
 
 print("[CubeMerger] helpers ok")
@@ -356,8 +362,8 @@ gui.ResetOnSpawn = false
 gui.Parent = parentGui
 
 local main = Instance.new("Frame")
-main.Size = UDim2.fromOffset(260, 450)
-main.Position = UDim2.new(0, 20, 0.5, -225)
+main.Size = UDim2.fromOffset(260, 480)
+main.Position = UDim2.new(0, 20, 0.5, -240)
 main.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
 main.BorderSizePixel = 0
 main.Active = true
@@ -425,9 +431,14 @@ local markBtn = mkButton("Mark obstacle", 134, 154, 118, 26, Color3.fromRGB(160,
 local undoBtn = mkButton("Undo obstacle", 8, 184, 118, 26, Color3.fromRGB(60, 60, 70))
 local clearBtn = mkButton("Clear obstacles", 134, 184, 118, 26, Color3.fromRGB(60, 60, 70))
 
+-- break timer
+local timerLabel = mkLabel("Break timer: idle", 8, 216, 244, 22)
+timerLabel.TextSize = 14
+timerLabel.TextColor3 = Color3.fromRGB(130, 180, 255)
+
 local list = Instance.new("ScrollingFrame")
-list.Size = UDim2.new(1, -16, 1, -224)
-list.Position = UDim2.fromOffset(8, 216)
+list.Size = UDim2.new(1, -16, 1, -254)
+list.Position = UDim2.fromOffset(8, 246)
 list.BackgroundColor3 = Color3.fromRGB(35, 35, 42)
 list.BorderSizePixel = 0
 list.ScrollBarThickness = 4
@@ -882,24 +893,27 @@ local function scheduleBreak()
 end
 
 local function doEmote(name)
-    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-    if not hum then return end
+    -- own thread, so a slow emote or chat call can never stall the break timer
+    task.spawn(function()
+        local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        if not hum then return end
 
-    local ok, res = pcall(function() return hum:PlayEmote(name) end)
-    if ok and res then return end
+        local ok, res = pcall(function() return hum:PlayEmote(name) end)
+        if ok and res then return end
 
-    pcall(function()
-        local TCS = game:GetService("TextChatService")
-        local channels = TCS:FindFirstChild("TextChannels")
-        local general = channels and channels:FindFirstChild("RBXGeneral")
-        if general then
-            general:SendAsync("/e " .. name)
-            return
-        end
-        local RS = game:GetService("ReplicatedStorage")
-        local events = RS:FindFirstChild("DefaultChatSystemChatEvents")
-        local say = events and events:FindFirstChild("SayMessageRequest")
-        if say then say:FireServer("/e " .. name, "All") end
+        pcall(function()
+            local TCS = game:GetService("TextChatService")
+            local channels = TCS:FindFirstChild("TextChannels")
+            local general = channels and channels:FindFirstChild("RBXGeneral")
+            if general then
+                general:SendAsync("/e " .. name)
+                return
+            end
+            local RS = game:GetService("ReplicatedStorage")
+            local events = RS:FindFirstChild("DefaultChatSystemChatEvents")
+            local say = events and events:FindFirstChild("SayMessageRequest")
+            if say then say:FireServer("/e " .. name, "All") end
+        end)
     end)
 end
 
@@ -944,24 +958,33 @@ end
 
 local function takeBreak()
     local len = math.random(BREAK_LENGTH[1], BREAK_LENGTH[2])
+    local startedAt = tick()
+    local deadline = startedAt + len          -- real wall-clock deadline
+    breakEndsAt = deadline
     local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
     local r = root()
     releaseCamera()
     if hum and r then hum:MoveTo(r.Position) end
 
-    -- counts the real time each wait took, so it can't drift
-    local elapsed, lastEmoteAt = 0, -1000
-    while not stopFlag and elapsed < len do
-        if elapsed - lastEmoteAt > 20 then
+    local lastEmoteAt = 0
+    while not stopFlag and tick() < deadline do
+        if tick() - lastEmoteAt > 20 then
             doEmote(DANCES[math.random(#DANCES)])
-            lastEmoteAt = elapsed
+            lastEmoteAt = tick()
         end
-        local left = math.max(0, math.ceil(len - elapsed))
-        status.Text = string.format("Break: %d:%02d left", math.floor(left / 60), left % 60)
-        elapsed += task.wait(0.5)
+        status.Text = "Break: " .. mmss(deadline - tick()) .. " left"
+        task.wait(0.5)
     end
+    print(string.format("[CubeMerger] break: planned %ds, real %.1fs", len, tick() - startedAt))
+    breakEndsAt = nil
 
-    wakeUp()
+    -- wake up, but never wait more than 8 seconds for it
+    local done = false
+    local w0 = tick()
+    task.spawn(function() pcall(wakeUp) done = true end)
+    while not done and tick() - w0 < 8 do task.wait(0.1) end
+    print(string.format("[CubeMerger] wake-up took %.1fs", tick() - w0))
+
     scheduleBreak()
 end
 
@@ -972,6 +995,24 @@ breakBtn.MouseButton1Click:Connect(function()
     if BREAKS_ENABLED then scheduleBreak() end
 end)
 breakBtn.Text = "Breaks: " .. (BREAKS_ENABLED and "ON" or "OFF")
+
+-- live break timer
+task.spawn(function()
+    while gui.Parent do
+        local text
+        if breakEndsAt then
+            text = "On break: " .. mmss(breakEndsAt - tick()) .. " left"
+        elseif not BREAKS_ENABLED then
+            text = "Breaks are off"
+        elseif busy then
+            text = "Next break in " .. mmss(nextBreak - tick())
+        else
+            text = "Break timer: idle"
+        end
+        timerLabel.Text = text
+        task.wait(0.25)
+    end
+end)
 
 ---------------------------------------------------------------- main loop
 local function autoChain()
@@ -1027,6 +1068,7 @@ local function autoChain()
         end
     end
 
+    breakEndsAt = nil
     releaseCamera()
     status.Text = finalMsg
     autoBtn.Text = "AUTO CHAIN (start)"
