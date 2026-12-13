@@ -12,8 +12,8 @@ local playerGui = player:WaitForChild("PlayerGui")
 local folder = workspace:WaitForChild("Cubes")
 
 -- Settings
-local TARGET = 2048        -- cube to build up to (also changeable in the panel)
-local MAX_COUNT = 4        -- never make more than this many of the target cube
+local TARGET = 1048        -- cube to build up to (also changeable in the panel)
+local MAX_COUNT = 8        -- never make more than this many of the target cube
 local ALREADY_HAVE = 0     -- target cubes you already own (counts toward the max)
 local PARK_SPACING = 30    -- studs kept between target cubes
 local STOCKPILE = 16       -- make this many 2 Cubes before merging
