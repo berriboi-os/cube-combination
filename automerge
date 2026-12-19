@@ -21,21 +21,29 @@ local ALREADY_HAVE = 0     -- target cubes you already own (counts toward the ma
 local PARK_SPACING = 30    -- studs kept between target cubes
 local STOCKPILE = 16       -- make this many 2 Cubes before merging
 local REACH = 7
-local STEP = 0.25
+local STEP = 0.25          -- base pause between actions (randomised around this)
 local USE_INSET = false
 local CAM_HEIGHT = 14
 local LOOK_AHEAD = 4
 local HOLD_RIGHT_CLICK = true  -- hold right click while turning the camera (set false if the game reacts to it)
 local DISMISS_POPUPS = false   -- OFF by default; turn on once everything else works
 local IGNORE_PROMPTS = false   -- OFF by default; turns off E prompts on cubes/objects
-local USE_HIDDEN_GUI = false   -- true = executor's hidden UI folder instead of PlayerGui
+local USE_HIDDEN_GUI = true    -- true = executor's hidden UI folder (falls back to PlayerGui if gethui is missing)
 local TOGGLE_UI = Enum.KeyCode.RightShift
 local WHITE, RED = "White Cube", "Red Cube"
+local MAX_FAILS = 12           -- consecutive failed merges before the script gives up
+local SESSION_LIMIT_MIN = 0    -- stop on its own after this many minutes (0 = off)
 
--- Breaks
+-- Executioner (the entity that spawns when the anti-cheat flags you)
+local EXECUTIONER_NAME = "executioner"   -- matched case-insensitively against instance names in workspace
+local EXECUTIONER_ACTION = "stop"        -- "stop" = halt the script, "pause" = stand still until it is gone
+
+-- Breaks (irregular on purpose: long work stretches, mostly short breaks, sometimes a long one)
 local BREAKS_ENABLED = true
-local BREAK_EVERY = {60, 120}     -- a break starts every 1-2 min (random, in seconds)
-local BREAK_LENGTH = {60, 120}    -- each break lasts 1:00-2:00 (random, to the second)
+local WORK_STRETCH = {240, 840}     -- seconds of work between breaks (4-14 min)
+local BREAK_SHORT = {20, 75}        -- seconds
+local BREAK_LONG = {120, 420}       -- seconds
+local LONG_BREAK_CHANCE = 0.2
 local DANCES = {"dance", "dance2", "dance3"}
 
 -- Obstacles
@@ -53,6 +61,7 @@ local nextBreak = 0
 local breakEndsAt = nil
 local normalWalk = nil
 local dismissPopups = function() end   -- defined after the UI exists
+local executionerSeen = nil
 
 ---------------------------------------------------------------- ignore E prompts
 if IGNORE_PROMPTS then
@@ -71,6 +80,25 @@ end
 ---------------------------------------------------------------- helpers
 local function rnd(a, b) return a + math.random() * (b - a) end
 local function pause(a, b) task.wait(rnd(a, b)) end
+
+-- mostly near the median, sometimes slower, occasionally a real hesitation
+local function humanDelay(median)
+    local z = (math.random() + math.random() + math.random() - 1.5) * 2
+    local d = median * math.exp(z * 0.35)
+    if math.random() < 0.05 then d += rnd(0.8, 3) end
+    return math.clamp(d, median * 0.4, median * 6)
+end
+local function hpause(median) task.wait(humanDelay(median)) end
+
+local function randName()
+    local chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    local t = {}
+    for i = 1, math.random(8, 14) do
+        local k = math.random(#chars)
+        t[i] = chars:sub(k, k)
+    end
+    return table.concat(t)
+end
 
 local function getPart(obj)
     if not obj then return nil end
@@ -184,7 +212,7 @@ local function walkTo(part)
 
     local reach = REACH - rnd(0, 2)
     local aimOffset = Vector3.new(rnd(-2, 2), 0, rnd(-2, 2))
-    pause(0.15, 0.5)
+    hpause(0.3)
 
     local t0 = os.clock()
     while not stopFlag and part.Parent do
@@ -221,11 +249,14 @@ local function walkTo(part)
                     local before = r.Position
                     stepMove(hum, r.Position + dir * stepLen + side)
 
+                    -- stop-and-go like a real hand on the keys
                     if math.random() < 0.35 then
                         local rr = root()
                         if rr then hum:MoveTo(rr.Position) end
-                        pause(0.04, 0.22)
+                        hpause(0.12)
                     end
+                    -- the odd random hop
+                    if math.random() < 0.04 then hum.Jump = true end
 
                     local r2 = root()
                     if not r2 then return false end
@@ -241,6 +272,8 @@ local function walkTo(part)
                 if replan then break end
                 if (part.Position - wps[#wps].Position).Magnitude > 8 then break end
             end
+            -- a path with fewer than 2 waypoints skips the loop above; never spin
+            pause(0.05, 0.15)
         else
             local dir = Vector3.new(part.Position.X - r.Position.X, 0, part.Position.Z - r.Position.Z)
             if dir.Magnitude > 0.1 then
@@ -314,9 +347,14 @@ local function aimFromAbove(part)
     local cf = CFrame.lookAt(part.Position + Vector3.new(0, CAM_HEIGHT, 0) - flat * 5, part.Position)
     turnToward(cf)
 
-    local v = camera:WorldToViewportPoint(part.Position)
-    local x = v.X + rnd(-3, 3)
-    local y = v.Y + (USE_INSET and GuiService:GetGuiInset().Y or 0) + rnd(-3, 3)
+    -- aim at a random spot on the cube, not its exact centre every time
+    local half = part.Size * 0.3
+    local aimPos = part.Position + Vector3.new(
+        rnd(-half.X, half.X), rnd(0, half.Y), rnd(-half.Z, half.Z))
+    local v, onScreen = camera:WorldToViewportPoint(aimPos)
+    if not onScreen then v = camera:WorldToViewportPoint(part.Position) end
+    local x = v.X
+    local y = v.Y + (USE_INSET and GuiService:GetGuiInset().Y or 0)
     humanMouseMove(x, y)
     return x, y
 end
@@ -357,7 +395,7 @@ if USE_HIDDEN_GUI and gethui then
 end
 
 local gui = Instance.new("ScreenGui")
-gui.Name = "CubeMerger"
+gui.Name = randName()
 gui.ResetOnSpawn = false
 gui.Parent = parentGui
 
@@ -483,6 +521,58 @@ prevBtn.MouseButton1Click:Connect(function() stepTarget(-1) end)
 nextBtn.MouseButton1Click:Connect(function() stepTarget(1) end)
 targetBox.FocusLost:Connect(function() setTarget(tonumber(targetBox.Text)) end)
 
+---------------------------------------------------------------- character + idle helpers (need the UI)
+local function ensureCharacter()
+    local t0 = tick()
+    local waited = false
+    while not stopFlag do
+        local c = player.Character
+        local h = c and c:FindFirstChildOfClass("Humanoid")
+        if h and h.Health > 0 and c:FindFirstChild("HumanoidRootPart") then
+            if waited then task.wait(rnd(1, 2.5)) end
+            return true
+        end
+        waited = true
+        status.Text = "Waiting for character..."
+        task.wait(0.5)
+        if tick() - t0 > 60 then return false end
+    end
+    return false
+end
+
+local function idleGlance()
+    local cf = camera.CFrame
+    smoothCamera(cf * CFrame.Angles(0, math.rad(rnd(-35, 35)), 0), rnd(0.5, 1.2))
+    hpause(0.6)
+    releaseCamera()
+end
+
+local function maybeIdle()
+    local roll = math.random()
+    if roll < 0.10 then
+        status.Text = "Looking around"
+        idleGlance()
+    elseif roll < 0.18 then
+        status.Text = "Pausing"
+        task.wait(rnd(1.5, 6))
+    end
+end
+
+---------------------------------------------------------------- executioner watch
+local function isExecutioner(inst)
+    if not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
+    return inst.Name:lower():find(EXECUTIONER_NAME, 1, true) ~= nil
+end
+
+workspace.DescendantAdded:Connect(function(d)
+    local ok, hit = pcall(isExecutioner, d)
+    if ok and hit then
+        executionerSeen = d
+        print("[CubeMerger] executioner spawned: " .. d:GetFullName())
+        if EXECUTIONER_ACTION == "stop" and busy then stopFlag = true end
+    end
+end)
+
 ---------------------------------------------------------------- obstacle zones (2-corner marking)
 local zones = {}
 local marking = false
@@ -526,7 +616,7 @@ local function addZone(p1, p2)
     end
 
     local part = Instance.new("Part")
-    part.Name = "CubeMergerZone"
+    part.Name = randName()
     part.Anchored = true
     part.CanCollide = true
     part.CanQuery = false
@@ -584,6 +674,7 @@ UIS.InputBegan:Connect(function(input, processed)
     if not corner1 then
         corner1 = pos
         cornerMarker = Instance.new("Part")
+        cornerMarker.Name = randName()
         cornerMarker.Shape = Enum.PartType.Ball
         cornerMarker.Size = Vector3.new(2, 2, 2)
         cornerMarker.Anchored = true
@@ -711,16 +802,16 @@ local function mergeStep(A, B)
 
     status.Text = "Walking to " .. A.obj.Name
     if not walkTo(A.part) then return fail() end
-    task.wait(STEP)
+    hpause(STEP * 1.5)
     status.Text = "Grabbing " .. A.obj.Name
     clickOn(A.part)
     dismissPopups(true)
-    task.wait(STEP)
+    hpause(STEP * 1.5)
 
     if not B.obj.Parent then return fail() end
     status.Text = "Carrying to " .. B.obj.Name
     if not walkTo(B.part) then return fail() end
-    task.wait(STEP)
+    hpause(STEP * 1.5)
     status.Text = "Dropping (Q)"
     dropOn(B.part)
     dismissPopups(true)
@@ -784,6 +875,7 @@ local function parkCube(cube)
     if not spot then status.Text = "No free spot to park" return false end
 
     local marker = Instance.new("Part")
+    marker.Name = randName()
     marker.Anchored = true
     marker.CanCollide = false
     marker.CanQuery = false
@@ -795,12 +887,12 @@ local function parkCube(cube)
 
     local ok = false
     if cube.obj.Parent and walkTo(cube.part) then
-        task.wait(STEP)
+        hpause(STEP * 1.5)
         clickOn(cube.part)
         dismissPopups(true)
-        task.wait(STEP)
+        hpause(STEP * 1.5)
         if walkTo(marker) then
-            task.wait(STEP)
+            hpause(STEP * 1.5)
             dropOn(marker)
             ok = true
         end
@@ -884,12 +976,12 @@ local function remap(failN)
     pressQ()
     dismissPopups(true)
     if failN % 3 == 0 then unstick() end
-    task.wait(1)
+    task.wait(math.min(1 + failN * 0.5, 10))
 end
 
----------------------------------------------------------------- break time (random dance)
+---------------------------------------------------------------- break time (random dance or just standing around)
 local function scheduleBreak()
-    nextBreak = os.clock() + math.random(BREAK_EVERY[1], BREAK_EVERY[2])
+    nextBreak = os.clock() + rnd(WORK_STRETCH[1], WORK_STRETCH[2])
 end
 
 local function doEmote(name)
@@ -957,7 +1049,9 @@ local function wakeUp()
 end
 
 local function takeBreak()
-    local len = math.random(BREAK_LENGTH[1], BREAK_LENGTH[2])
+    local range = (math.random() < LONG_BREAK_CHANCE) and BREAK_LONG or BREAK_SHORT
+    local len = rnd(range[1], range[2])
+    local useDance = math.random() < 0.5
     local startedAt = tick()
     local deadline = startedAt + len          -- real wall-clock deadline
     breakEndsAt = deadline
@@ -968,14 +1062,15 @@ local function takeBreak()
 
     local lastEmoteAt = 0
     while not stopFlag and tick() < deadline do
-        if tick() - lastEmoteAt > 20 then
+        if useDance and tick() - lastEmoteAt > 20 then
             doEmote(DANCES[math.random(#DANCES)])
             lastEmoteAt = tick()
         end
         status.Text = "Break: " .. mmss(deadline - tick()) .. " left"
         task.wait(0.5)
     end
-    print(string.format("[CubeMerger] break: planned %ds, real %.1fs", len, tick() - startedAt))
+    print(string.format("[CubeMerger] break: planned %.0fs, real %.1fs (%s)", len, tick() - startedAt,
+        useDance and "dance" or "idle"))
     breakEndsAt = nil
 
     -- wake up, but never wait more than 8 seconds for it
@@ -1024,19 +1119,53 @@ local function autoChain()
     if h0 and h0.WalkSpeed > 0 then normalWalk = h0.WalkSpeed end
     autoBtn.Text = "AUTO CHAIN (running)"
     scheduleBreak()
-    local carry, fails = nil, 0
+
+    -- is an executioner already out there?
+    executionerSeen = nil
+    pcall(function()
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if isExecutioner(d) then executionerSeen = d break end
+        end
+    end)
+
+    local sessionStart = tick()
+    local carry, fails, errors = nil, 0, 0
     local finalMsg = "Stopped"
 
-    while not stopFlag do
+    -- returns true when the whole job is over
+    local function iteration()
         if haveTarget() >= MAX_COUNT then
             finalMsg = "Done: " .. haveTarget() .. " x " .. TARGET .. " cubes"
-            break
+            return true
+        end
+        if SESSION_LIMIT_MIN > 0 and tick() - sessionStart > SESSION_LIMIT_MIN * 60 then
+            finalMsg = "Session limit reached"
+            return true
+        end
+
+        if executionerSeen and not executionerSeen.Parent then executionerSeen = nil end
+        if executionerSeen then
+            if EXECUTIONER_ACTION == "stop" then
+                finalMsg = "Executioner spawned, stopped"
+                return true
+            end
+            status.Text = "Executioner is around, standing still"
+            local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            local r = root()
+            if hum and r then hum:MoveTo(r.Position) end
+            task.wait(1)
+            return false
+        end
+
+        if not ensureCharacter() then
+            if not stopFlag then finalMsg = "No character for 60s" end
+            return true
         end
 
         if BREAKS_ENABLED and os.clock() >= nextBreak then
             takeBreak()
             carry = nil
-            if stopFlag then break end
+            return false
         end
 
         dismissPopups()
@@ -1045,31 +1174,60 @@ local function autoChain()
             carry = nil
             status.Text = "Waiting for cubes..."
             task.wait(3)
-        else
-            local new = mergeStep(A, B)
-            if new then
-                fails = 0
-                if numOf(new.obj.Name) == TARGET then
-                    madeTarget += 1
-                    carry = nil
-                    parkCube(new)
-                    status.Text = TARGET .. " cubes: " .. haveTarget() .. "/" .. MAX_COUNT
-                else
-                    carry = (phase == "merge") and new or nil
-                    if phase == "gather" then
-                        status.Text = "Stockpile: " .. twosCount() .. "/" .. STOCKPILE .. " twos"
-                    end
-                end
-            elseif not stopFlag then
+            return false
+        end
+
+        local new = mergeStep(A, B)
+        if new then
+            fails = 0
+            if numOf(new.obj.Name) == TARGET then
+                madeTarget += 1
                 carry = nil
-                fails += 1
-                remap(fails)
+                parkCube(new)
+                status.Text = TARGET .. " cubes: " .. haveTarget() .. "/" .. MAX_COUNT
+            else
+                carry = (phase == "merge") and new or nil
+                if phase == "gather" then
+                    status.Text = "Stockpile: " .. twosCount() .. "/" .. STOCKPILE .. " twos"
+                end
             end
+            hpause(0.5)
+            maybeIdle()
+        elseif not stopFlag then
+            carry = nil
+            fails += 1
+            if fails > MAX_FAILS then
+                finalMsg = "Too many failed merges"
+                return true
+            end
+            remap(fails)
+        end
+        return false
+    end
+
+    while not stopFlag do
+        local ok, res = pcall(iteration)
+        if not ok then
+            errors += 1
+            warn("[CubeMerger] iteration error: " .. tostring(res))
+            carry = nil
+            pcall(releaseCamera)
+            pcall(rightHold, false)
+            if errors >= 10 then finalMsg = "Too many errors, check the console" break end
+            task.wait(2)
+        else
+            errors = 0
+            if res then break end
         end
     end
 
+    if EXECUTIONER_ACTION == "stop" and executionerSeen and executionerSeen.Parent then
+        finalMsg = "Executioner spawned, stopped"
+    end
+
     breakEndsAt = nil
-    releaseCamera()
+    pcall(releaseCamera)
+    pcall(rightHold, false)
     status.Text = finalMsg
     autoBtn.Text = "AUTO CHAIN (start)"
     busy = false
@@ -1087,19 +1245,23 @@ local function runOnce(nameA, nameB)
         return
     end
     busy, stopFlag = true, false
-    local r = root()
-    local A = r and nearest(cubesNamed(nameA), r.Position)
-    local B = A and nearest(cubesNamed(nameB), A.part.Position, nameA == nameB and A or nil)
-    if A and B then
-        local new = mergeStep(A, B)
-        if new and numOf(new.obj.Name) == TARGET then
-            madeTarget += 1
-            parkCube(new)
+    local ok, err = pcall(function()
+        local r = root()
+        local A = r and nearest(cubesNamed(nameA), r.Position)
+        local B = A and nearest(cubesNamed(nameB), A.part.Position, nameA == nameB and A or nil)
+        if A and B then
+            local new = mergeStep(A, B)
+            if new and numOf(new.obj.Name) == TARGET then
+                madeTarget += 1
+                parkCube(new)
+            end
+        else
+            status.Text = "No pair for " .. nameA
         end
-    else
-        status.Text = "No pair for " .. nameA
-    end
-    releaseCamera()
+    end)
+    if not ok then warn("[CubeMerger] runOnce error: " .. tostring(err)) end
+    pcall(releaseCamera)
+    pcall(rightHold, false)
     busy = false
 end
 
@@ -1107,9 +1269,13 @@ autoBtn.MouseButton1Click:Connect(function() task.spawn(autoChain) end)
 btn2.MouseButton1Click:Connect(function()
     if busy then return end
     busy, stopFlag = true, false
-    local A, B = whiteRed()
-    if A then mergeStep(A, B) else status.Text = "Need a White + Red cube" end
-    releaseCamera()
+    local ok, err = pcall(function()
+        local A, B = whiteRed()
+        if A then mergeStep(A, B) else status.Text = "Need a White + Red cube" end
+    end)
+    if not ok then warn("[CubeMerger] make-2 error: " .. tostring(err)) end
+    pcall(releaseCamera)
+    pcall(rightHold, false)
     busy = false
 end)
 stopBtn.MouseButton1Click:Connect(function() stopFlag = true end)
