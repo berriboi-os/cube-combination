@@ -19,7 +19,7 @@ local TARGET = 2048        -- cube to build up to (also changeable in the panel)
 local MAX_COUNT = 4        -- never make more than this many of the target cube
 local ALREADY_HAVE = 0     -- target cubes you already own (counts toward the max)
 local PARK_SPACING = 30    -- studs kept between target cubes
-local STOCKPILE = 16       -- make this many 2 Cubes before merging
+local STOCKPILE = 64       -- make this many 2 Cubes before merging
 local REACH = 7
 local STEP = 0.25          -- base pause between actions (randomised around this)
 local USE_INSET = false
@@ -187,6 +187,12 @@ end
 local function mmss(seconds)
     seconds = math.max(0, math.ceil(seconds))
     return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+-- the only legal drops: white <-> red, or a numbered cube on the same number
+local function pairMatches(nameA, nameB)
+    if numOf(nameA) then return nameA == nameB end
+    return (nameA == WHITE and nameB == RED) or (nameA == RED and nameB == WHITE)
 end
 
 -- which cube in the Cubes folder does this instance belong to (nil if none)
@@ -480,11 +486,16 @@ local function clickOn(part)
 end
 
 local function dropOn(part)
-    aimFromAbove(part)
+    local _, _, coveredBy = aimFromAbove(part)
+    if coveredBy then
+        releaseCamera()
+        return false, coveredBy
+    end
     pause(0.15, 0.4)
     pressQ()
     pause(0.1, 0.25)
     releaseCamera()
+    return true
 end
 
 ---------------------------------------------------------------- UI
@@ -916,8 +927,14 @@ local function mergeStep(A, B)
     status.Text = "Carrying to " .. B.obj.Name
     if not walkTo(B.part) then return fail() end
     hpause(STEP * 1.5)
+    -- the target may have been merged, renamed or buried while we walked over
+    if not B.obj.Parent or not pairMatches(A.obj.Name, B.obj.Name) then return fail() end
     status.Text = "Dropping (Q)"
-    dropOn(B.part)
+    local dropped, coverB = dropOn(B.part)
+    if not dropped then
+        conn:Disconnect()
+        return nil, "dropcovered", coverB, B.obj
+    end
     dismissPopups(true)
 
     local found
@@ -1432,6 +1449,14 @@ local function autoChain()
             end
             hpause(0.5)
             maybeIdle()
+        elseif why == "dropcovered" then
+            carry = nil
+            if coveredObj then tempSkip[coveredObj] = tick() + SKIP_COVERED_SECONDS end
+            lastCover = coverObj
+            status.Text = "Target is covered, putting the cube down"
+            releaseCamera()
+            pressQ()
+            task.wait(1)
         elseif why == "covered" then
             carry = nil
             if coveredObj then tempSkip[coveredObj] = tick() + SKIP_COVERED_SECONDS end
