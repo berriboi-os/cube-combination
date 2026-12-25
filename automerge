@@ -49,6 +49,13 @@ local SKIP_COVERED_SECONDS = 30             -- a cube that turned out to be cove
 local MAX_RELOCATIONS = 8                   -- stacked cubes moved away in a row before asking for help
 local DEBUG_CLICK_HITS = true               -- print what a click lands on when it is not a cube
 
+local SIDE_MARGIN = 4                       -- extra studs of space when putting a cube down beside a stack
+
+-- Held cube (soft-lock guard)
+local HELD_CHECK = true             -- look in the inventory for a cube we are still holding and drop it on its match
+local HELD_MATCH_WORD = "cube"      -- ASSUMPTION: a Backpack/held Tool whose name contains this word is a cube
+local DEBUG_HELD = true             -- print the Backpack/held tools whenever they change (to confirm the assumption)
+
 -- Executioner (the entity that spawns when the anti-cheat flags you)
 local EXECUTIONER_NAME = "executioner"   -- matched case-insensitively against instance names in workspace
 local EXECUTIONER_ACTION = "stop"        -- "stop" = halt the script, "pause" = stand still until it is gone
@@ -81,10 +88,15 @@ local inventoryFullAt = nil
 local inventoryIgnoreUntil = 0
 local coveredSet = {}      -- cube -> the cube sitting on top of it
 local tempSkip = {}        -- cube -> time until which it is ignored
-local lastCover = nil
+local forcedCover = {}      -- cube -> {cover = cube a click/drop check found on top of it, expires = time}
+local selectCovered = false  -- true = covered cubes may be picked (their cover is moved off first)
+
+local lastGrabName = nil   -- name of the cube we most recently clicked to pick up
+local heldSig = ""
 
 local function isSkipped(obj)
-    return coveredSet[obj] ~= nil or (tempSkip[obj] ~= nil and tempSkip[obj] > tick())
+    return (not selectCovered and coveredSet[obj] ~= nil)
+        or (tempSkip[obj] ~= nil and tempSkip[obj] > tick())
 end
 
 ---------------------------------------------------------------- ignore E prompts
@@ -189,6 +201,50 @@ local function mmss(seconds)
     return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
 end
 
+-- a cube we are holding or carrying in the inventory (nil if none)
+-- ASSUMES held cubes show up as Tools in the character or the Backpack, named like the cube
+local function heldCubeTool()
+    local function isCube(t)
+        return t:IsA("Tool") and t.Name:lower():find(HELD_MATCH_WORD, 1, true) ~= nil
+    end
+    local c = player.Character
+    if c then
+        for _, t in ipairs(c:GetChildren()) do
+            if isCube(t) then return t end
+        end
+    end
+    local bp = player:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if isCube(t) then return t end
+        end
+    end
+    return nil
+end
+
+local function reportHeld()
+    if not DEBUG_HELD then return end
+    local names = {}
+    local c = player.Character
+    if c then
+        for _, t in ipairs(c:GetChildren()) do
+            if t:IsA("Tool") then names[#names + 1] = t.Name .. " (held)" end
+        end
+    end
+    local bp = player:FindFirstChildOfClass("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") then names[#names + 1] = t.Name .. " (backpack)" end
+        end
+    end
+    table.sort(names)
+    local sig = table.concat(names, ", ")
+    if sig ~= heldSig then
+        heldSig = sig
+        print("[CubeMerger] tools: " .. (sig == "" and "none" or sig))
+    end
+end
+
 -- the only legal drops: white <-> red, or a numbered cube on the same number
 local function pairMatches(nameA, nameB)
     if numOf(nameA) then return nameA == nameB end
@@ -225,6 +281,14 @@ local function refreshCovered()
                     break
                 end
             end
+        end
+    end
+    local now = tick()
+    for obj, f in pairs(forcedCover) do
+        if obj.Parent and f.cover.Parent and f.expires > now then
+            if not set[obj] then set[obj] = f.cover end
+        else
+            forcedCover[obj] = nil
         end
     end
     coveredSet = set
@@ -494,16 +558,37 @@ local function dropOn(part)
     pause(0.15, 0.4)
     pressQ()
     pause(0.1, 0.25)
+    -- soft-lock guard: still holding the cube, so the drop did not take; try again
+    if HELD_CHECK then
+        for _ = 1, 3 do
+            task.wait(0.5)
+            if not heldCubeTool() then break end
+            pressQ()
+            pause(0.1, 0.25)
+        end
+    end
     releaseCamera()
     return true
 end
 
 ---------------------------------------------------------------- UI
 local parentGui = playerGui
-if USE_HIDDEN_GUI and gethui then
-    local ok, h = pcall(gethui)
-    if ok and h then parentGui = h end
+if USE_HIDDEN_GUI then
+    local ok, h = pcall(function() return gethui and gethui() end)
+    if ok and h then
+        parentGui = h
+    else
+        -- no gethui: try CoreGui before falling back to PlayerGui
+        local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+        if ok2 and cg then
+            local probe = Instance.new("Folder")
+            local ok3 = pcall(function() probe.Parent = cg end)
+            if ok3 and probe.Parent == cg then parentGui = cg end
+            probe:Destroy()
+        end
+    end
 end
+print("[CubeMerger] GUI parent: " .. parentGui:GetFullName())
 
 local gui = Instance.new("ScreenGui")
 gui.Name = randName()
@@ -903,9 +988,14 @@ if DISMISS_POPUPS then
 end
 
 ---------------------------------------------------------------- one merge step
+local clearCover   -- defined after parkCube
 local function mergeStep(A, B)
     local nA = numOf(A.obj.Name)
     local expected = nA and nA * 2 or 2
+
+    -- free both cubes first: anything sitting on them has to come off before we grab or drop
+    if coveredSet[A.obj] and not clearCover(A) then return nil, "coverfail", nil, A.obj end
+    if coveredSet[B.obj] and not clearCover(B) then return nil, "coverfail", nil, B.obj end
 
     local added = {}
     local conn = folder.ChildAdded:Connect(function(o) table.insert(added, o) end)
@@ -920,7 +1010,10 @@ local function mergeStep(A, B)
         conn:Disconnect()
         return nil, "covered", coverA, A.obj
     end
+    lastGrabName = A.obj.Name
     dismissPopups(true)
+    task.wait(0.3)
+    reportHeld()
     hpause(STEP * 1.5)
 
     if not B.obj.Parent then return fail() end
@@ -990,9 +1083,9 @@ local function pickParkSpot()
     end
 end
 
-local function parkCube(cube, label)
+local function parkCube(cube, label, spotOverride)
     status.Text = label or ("Parking " .. TARGET .. " cube")
-    local spot = pickParkSpot()
+    local spot = spotOverride or pickParkSpot()
     if not spot then status.Text = "No free spot to park" return false end
 
     local marker = Instance.new("Part")
@@ -1010,6 +1103,7 @@ local function parkCube(cube, label)
     if cube.obj.Parent and walkTo(cube.part) then
         hpause(STEP * 1.5)
         local grabbed = clickOn(cube.part)
+        if grabbed then lastGrabName = cube.obj.Name end
         dismissPopups(true)
         hpause(STEP * 1.5)
         if grabbed and walkTo(marker) then
@@ -1020,6 +1114,122 @@ local function parkCube(cube, label)
     end
     marker:Destroy()
     return ok
+end
+
+---------------------------------------------------------------- lifting covers off a cube
+-- a free spot on the ground beside `covered`, on the side we stand, for the cube that sits on it
+local function pickSideSpot(covered, cover)
+    local r = root()
+    if not r then return end
+    local base = covered.part.Position
+    local coverSize = cover.part.Size.X
+    local baseRad = (covered.part.Size.X + coverSize) / 2 + SIDE_MARGIN
+
+    local others = {}
+    for _, obj in ipairs(folder:GetChildren()) do
+        local p = getPart(obj)
+        if p and obj ~= cover.obj then
+            table.insert(others, {pos = p.Position, size = p.Size.X})
+        end
+    end
+
+    rayParams.FilterDescendantsInstances = {player.Character, folder}
+    local checker = PathfindingService:CreatePath({AgentRadius = 3, AgentHeight = 6, AgentCanJump = true})
+    local towardMe = math.atan2(r.Position.Z - base.Z, r.Position.X - base.X)
+    local offsets = {0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8}
+
+    for ring = 0, 2 do
+        local rad = baseRad + ring * 5
+        for _, off in ipairs(offsets) do
+            local ang = towardMe + off * (math.pi / 8)
+            local x, z = base.X + math.cos(ang) * rad, base.Z + math.sin(ang) * rad
+            local hit = workspace:Raycast(Vector3.new(x, r.Position.Y + 50, z), Vector3.new(0, -120, 0), rayParams)
+            if hit and math.abs(hit.Position.Y - r.Position.Y) < 8 then
+                local free = true
+                for _, o in ipairs(others) do
+                    if flatDist(o.pos, hit.Position) < (o.size + coverSize) / 2 + SIDE_MARGIN - 0.01 then
+                        free = false
+                        break
+                    end
+                end
+                if free then
+                    local ok = pcall(function() checker:ComputeAsync(r.Position, hit.Position) end)
+                    if ok and checker.Status == Enum.PathStatus.Success then
+                        return hit.Position
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- lifts whatever sits on `cube` off, one layer at a time, and puts it down beside it
+-- returns true once the cube is free
+clearCover = function(cube)
+    for _ = 1, 4 do
+        if stopFlag or not cube.obj.Parent then return false end
+        refreshCovered()
+        if not coveredSet[cube.obj] then return true end
+
+        local top = topOf(cube.obj)
+        local topPart = getPart(top)
+        if top == cube.obj or not topPart then return false end
+
+        local label = "Moving " .. top.Name .. " off " .. cube.obj.Name
+        local cover = {obj = top, part = topPart}
+        local spot = pickSideSpot(cube, cover)
+        if not spot then
+            status.Text = "No free spot beside the stack"
+            return false
+        end
+        if not parkCube(cover, label, spot) then return false end
+        forcedCover[cube.obj] = nil
+        task.wait(rnd(0.6, 1.2))   -- let it settle
+    end
+    refreshCovered()
+    return not coveredSet[cube.obj]
+end
+
+---------------------------------------------------------------- cube stuck in the inventory
+-- walks to the cube the held cube belongs on and drops it there; falls back to putting it down
+-- returns true once nothing cube-like is held any more
+local function dropHeld()
+    local tool = heldCubeTool()
+    if not tool then return true end
+
+    local name = tool.Name
+    if not (numOf(name) or name == WHITE or name == RED) then
+        name = lastGrabName or name    -- the tool is not named like a cube, go by what we last grabbed
+    end
+    status.Text = "Holding " .. name .. ", dropping it on its match"
+
+    -- we cannot lift a cover off while our hands are full, so only free targets count
+    refreshCovered()
+    selectCovered = false
+    local r = root()
+    local n = numOf(name)
+    local want = (name == WHITE and RED) or (name == RED and WHITE) or name
+    local target
+    if r and (not n or canMake(n)) then
+        target = nearest(cubesNamed(want), r.Position)
+    end
+
+    if target and walkTo(target.part) then
+        hpause(STEP * 1.5)
+        if target.obj.Parent and pairMatches(name, target.obj.Name) then
+            local dropped = dropOn(target.part)
+            if dropped and not heldCubeTool() then return true end
+        end
+    end
+
+    -- no usable target, or the drop did not take: put it down where we stand
+    releaseCamera()
+    for _ = 1, 3 do
+        pressQ()
+        task.wait(0.6)
+        if not heldCubeTool() then return true end
+    end
+    return false
 end
 
 ---------------------------------------------------------------- picking what to merge
@@ -1053,8 +1263,7 @@ local function lowestPair()
     if A and B then return A, B end
 end
 
-local function pickPair(carry)
-    refreshCovered()
+local function pickPairCore(carry)
     if carry and carry.obj.Parent then
         local n = numOf(carry.obj.Name)
         if n and canMake(n) then
@@ -1075,6 +1284,18 @@ local function pickPair(carry)
 
     phase = "gather"
     return whiteRed()
+end
+
+-- free pairs first; only when none exist, take pairs that have a cube sitting on them
+local function pickPair(carry)
+    refreshCovered()
+    selectCovered = false
+    local A, B = pickPairCore(carry)
+    if A then return A, B end
+    selectCovered = true
+    A, B = pickPairCore(carry)
+    selectCovered = false
+    return A, B
 end
 
 ---------------------------------------------------------------- failure recovery
@@ -1322,18 +1543,6 @@ local function clearInventory()
     return dropped
 end
 
--- a cube sitting on top of others that nothing else can clear (nil if there is none)
-local function findBlocker()
-    for a in pairs(coveredSet) do
-        if a.Parent then
-            local top = topOf(a)
-            if top ~= a and top.Parent and not isSkipped(top) then return top end
-        end
-    end
-    if lastCover and lastCover.Parent then return lastCover end
-    return nil
-end
-
 ---------------------------------------------------------------- main loop
 local function autoChain()
     if busy then return end
@@ -1356,8 +1565,19 @@ local function autoChain()
     local sessionStart = tick()
     local carry, fails, errors = nil, 0, 0
     local relocations = 0
-    tempSkip, lastCover, inventoryFullAt = {}, nil, nil
+    tempSkip, forcedCover, inventoryFullAt = {}, {}, nil
     local finalMsg = "Stopped"
+
+    -- a click/drop check found a cube on top of another: remember it so the cover gets moved off
+    local function noteCovered(coveredObj, coverObj)
+        if not (coveredObj and coverObj) then return end
+        if relocations < MAX_RELOCATIONS then
+            relocations += 1
+            forcedCover[coveredObj] = {cover = coverObj, expires = tick() + 60}
+        else
+            tempSkip[coveredObj] = tick() + SKIP_COVERED_SECONDS
+        end
+    end
 
     -- returns true when the whole job is over
     local function iteration()
@@ -1397,6 +1617,26 @@ local function autoChain()
 
         dismissPopups()
 
+        -- soft-lock guard: a cube left in the inventory is finished off before anything new starts
+        if HELD_CHECK then
+            reportHeld()
+            if heldCubeTool() then
+                carry = nil
+                if dropHeld() then
+                    hpause(0.5)
+                    return false
+                end
+                fails += 1
+                if fails > MAX_FAILS then
+                    finalMsg = "A cube is stuck in the inventory"
+                    return true
+                end
+                status.Text = "Cube stuck in inventory, retrying"
+                task.wait(1)
+                return false
+            end
+        end
+
         if inventoryIsFull() then
             if INVENTORY_FULL_ACTION == "stop" then
                 finalMsg = "Inventory full, stopped"
@@ -1419,14 +1659,6 @@ local function autoChain()
         local A, B = pickPair(carry)
         if not A then
             carry = nil
-            local blocker = relocations < MAX_RELOCATIONS and findBlocker()
-            local bPart = blocker and getPart(blocker)
-            if bPart then
-                relocations += 1
-                lastCover = nil
-                parkCube({obj = blocker, part = bPart}, "Moving a stacked cube")
-                return false
-            end
             status.Text = (relocations >= MAX_RELOCATIONS) and "Stacked cubes need your help" or "Waiting for cubes..."
             task.wait(3)
             return false
@@ -1451,17 +1683,25 @@ local function autoChain()
             maybeIdle()
         elseif why == "dropcovered" then
             carry = nil
-            if coveredObj then tempSkip[coveredObj] = tick() + SKIP_COVERED_SECONDS end
-            lastCover = coverObj
-            status.Text = "Target is covered, putting the cube down"
+            noteCovered(coveredObj, coverObj)
+            status.Text = "Target is covered, putting the cube down first"
             releaseCamera()
             pressQ()
             task.wait(1)
         elseif why == "covered" then
             carry = nil
+            noteCovered(coveredObj, coverObj)
+            status.Text = "Cube is covered, will move what's on it"
+        elseif why == "coverfail" then
+            carry = nil
             if coveredObj then tempSkip[coveredObj] = tick() + SKIP_COVERED_SECONDS end
-            lastCover = coverObj
-            status.Text = "Cube is covered, trying another"
+            fails += 1
+            if fails > MAX_FAILS then
+                finalMsg = "Could not clear the stacked cubes"
+                return true
+            end
+            status.Text = "Couldn't clear what's on top, trying another"
+            task.wait(1)
         elseif not stopFlag then
             carry = nil
             fails += 1
